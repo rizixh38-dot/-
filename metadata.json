@@ -1,0 +1,6 @@
+{
+  "name": "IF I WERE YOU - لو كنت مكاني",
+  "description": "شارك مواقف الحياة الحقيقية واكتشف كيف سيتصرف الآخرون مكانك — Share real-life dilemmas and see whether people would confront, walk away, or ask for clarification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

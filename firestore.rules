@@ -1,0 +1,633 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'rizixh38@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isNotSuspended() {
+      return isSignedIn() && (
+        !exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.isSuspended == false
+      );
+    }
+
+    function isSituationOwner(situationId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/situationOwners/$(situationId)) &&
+        get(/databases/$(database)/documents/situationOwners/$(situationId)).data.ownerId == request.auth.uid;
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidCategory(cat) {
+      return cat in ['work', 'family', 'relationships', 'friendship', 'money', 'study', 'ethics', 'other'];
+    }
+
+    function isValidLang(lang) {
+      return lang in ['ar', 'en', 'fr'];
+    }
+
+    function isValidStatus(status) {
+      return status in ['published', 'hidden', 'removed'];
+    }
+
+    function isValidChoice(choice) {
+      return choice in ['confront', 'walk_away', 'clarify'];
+    }
+
+    function isValidReportReason(reason) {
+      return reason in ['spam', 'harassment', 'hate_speech', 'misinformation', 'inappropriate', 'other'];
+    }
+
+    function isValidReportStatus(status) {
+      return status in ['pending', 'reviewed_removed', 'dismissed'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidProfile(data) {
+      return data.keys().hasAll(['id', 'username', 'displayName', 'bio', 'preferredLanguage', 'isSuspended', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'username', 'displayName', 'bio', 'avatarUrl', 'preferredLanguage', 'isSuspended', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 30 && data.username.matches('^[a-zA-Z0-9_]{3,30}$')
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 50
+        && data.bio is string && data.bio.size() <= 300
+        && (!('avatarUrl' in data) || isNullableString(data.avatarUrl, 500))
+        && isValidLang(data.preferredLanguage)
+        && data.isSuspended is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSituation(data) {
+      return data.keys().hasAll([
+          'id', 'authorId', 'categoryId', 'title', 'content', 'isAnonymous',
+          'status', 'confrontCount', 'walkAwayCount', 'clarifyCount',
+          'totalVotes', 'commentsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'authorId', 'authorUsername', 'authorDisplayName', 'authorAvatarUrl',
+          'categoryId', 'title', 'content', 'isAnonymous',
+          'truthAfterDecision', 'truthUpdatedAt', 'status',
+          'confrontCount', 'walkAwayCount', 'clarifyCount', 'totalVotes', 'commentsCount',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128
+        && (!('authorUsername' in data) || isNullableString(data.authorUsername, 30))
+        && (!('authorDisplayName' in data) || isNullableString(data.authorDisplayName, 50))
+        && (!('authorAvatarUrl' in data) || isNullableString(data.authorAvatarUrl, 500))
+        && isValidCategory(data.categoryId)
+        && data.title is string && data.title.size() >= 5 && data.title.size() <= 160
+        && data.content is string && data.content.size() >= 15 && data.content.size() <= 3000
+        && data.isAnonymous is bool
+        && (data.isAnonymous == false || (
+          data.authorId == 'anonymous' &&
+          (!('authorUsername' in data) || data.authorUsername == null) &&
+          (!('authorDisplayName' in data) || data.authorDisplayName == null) &&
+          (!('authorAvatarUrl' in data) || data.authorAvatarUrl == null)
+        ))
+        && (!('truthAfterDecision' in data) || data.truthAfterDecision == null || (data.truthAfterDecision is string && data.truthAfterDecision.size() >= 5 && data.truthAfterDecision.size() <= 2000))
+        && (!('truthUpdatedAt' in data) || data.truthUpdatedAt == null || data.truthUpdatedAt is timestamp)
+        && isValidStatus(data.status)
+        && data.confrontCount is int && data.confrontCount >= 0
+        && data.walkAwayCount is int && data.walkAwayCount >= 0
+        && data.clarifyCount is int && data.clarifyCount >= 0
+        && data.totalVotes is int && data.totalVotes == (data.confrontCount + data.walkAwayCount + data.clarifyCount)
+        && data.commentsCount is int && data.commentsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSituationOwner(data) {
+      return data.keys().hasAll(['situationId', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['situationId', 'ownerId', 'createdAt'])
+        && isValidId(data.situationId)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVote(data) {
+      return data.keys().hasAll(['userId', 'situationId', 'choice', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'situationId', 'choice', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.situationId)
+        && isValidChoice(data.choice)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserVoteIndex(data) {
+      return data.keys().hasAll(['userId', 'situationId', 'choice', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'situationId', 'choice', 'updatedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.situationId)
+        && isValidChoice(data.choice)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriber(data) {
+      return data.keys().hasAll(['userId', 'situationId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'situationId', 'createdAt'])
+        && isValidId(data.userId)
+        && isValidId(data.situationId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['id', 'situationId', 'authorId', 'authorUsername', 'authorDisplayName', 'content', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'situationId', 'authorId', 'authorUsername', 'authorDisplayName', 'authorAvatarUrl', 'parentId', 'content', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.situationId)
+        && isValidId(data.authorId)
+        && data.authorUsername is string && data.authorUsername.size() >= 1 && data.authorUsername.size() <= 30
+        && data.authorDisplayName is string && data.authorDisplayName.size() >= 1 && data.authorDisplayName.size() <= 50
+        && (!('authorAvatarUrl' in data) || isNullableString(data.authorAvatarUrl, 500))
+        && (!('parentId' in data) || isNullableString(data.parentId, 128))
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 1500
+        && isValidStatus(data.status)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedSituation(data) {
+      return data.keys().hasAll(['userId', 'situationId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'situationId', 'createdAt'])
+        && isValidId(data.userId)
+        && isValidId(data.situationId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'recipientId', 'situationTitle', 'type', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientId', 'actorId', 'actorName', 'situationId', 'situationTitle', 'commentId', 'type', 'isRead', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.recipientId)
+        && (!('actorId' in data) || isNullableString(data.actorId, 128))
+        && (!('actorName' in data) || isNullableString(data.actorName, 60))
+        && (!('situationId' in data) || isNullableString(data.situationId, 128))
+        && data.situationTitle is string && data.situationTitle.size() <= 160
+        && (!('commentId' in data) || isNullableString(data.commentId, 128))
+        && data.type in ['vote', 'comment', 'reply', 'truth_update', 'moderation']
+        && data.isRead is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['id', 'reporterId', 'targetType', 'situationId', 'targetExcerpt', 'reason', 'details', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'reporterId', 'targetType', 'situationId', 'commentId', 'targetExcerpt', 'reason', 'details', 'status', 'reviewedBy', 'reviewedAt', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.reporterId)
+        && data.targetType in ['situation', 'comment']
+        && isValidId(data.situationId)
+        && (!('commentId' in data) || isNullableString(data.commentId, 128))
+        && data.targetExcerpt is string && data.targetExcerpt.size() <= 200
+        && isValidReportReason(data.reason)
+        && data.details is string && data.details.size() <= 500
+        && isValidReportStatus(data.status)
+        && (!('reviewedBy' in data) || isNullableString(data.reviewedBy, 128))
+        && (!('reviewedAt' in data) || data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    // Helper: Check valid vote counter delta (+/- 1 per choice)
+    function isValidVoteCounterDelta() {
+      let dc = incoming().confrontCount - existing().confrontCount;
+      let dw = incoming().walkAwayCount - existing().walkAwayCount;
+      let dl = incoming().clarifyCount - existing().clarifyCount;
+      return dc >= -1 && dc <= 1
+        && dw >= -1 && dw <= 1
+        && dl >= -1 && dl <= 1
+        && (dc + dw + dl) >= -1 && (dc + dw + dl) <= 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Public Profiles (No PII)
+    // -------------------------------------------------------------------------
+    match /profiles/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidProfile(incoming())
+        && incoming().id == request.auth.uid
+        && incoming().isSuspended == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isValidProfile(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Owner updates profile fields (cannot change isSuspended)
+          (isOwner(userId)
+            && incoming().isSuspended == existing().isSuspended
+            && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'preferredLanguage', 'updatedAt']))
+          ||
+          // Action: Admin suspends/unsuspends user
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['isSuspended', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Trusted Admins Registry
+    // -------------------------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Situations (Posts)
+    // -------------------------------------------------------------------------
+    match /situations/{situationId} {
+      allow get: if isValidId(situationId) && (
+        existing().status == 'published' ||
+        isSituationOwner(situationId) ||
+        isAdmin()
+      );
+
+      allow list: if existing().status == 'published' || isAdmin();
+
+      allow create: if isValidId(situationId)
+        && isVerifiedUser()
+        && isNotSuspended()
+        && isValidSituation(incoming())
+        && incoming().id == situationId
+        && incoming().status == 'published'
+        && incoming().confrontCount == 0
+        && incoming().walkAwayCount == 0
+        && incoming().clarifyCount == 0
+        && incoming().totalVotes == 0
+        && incoming().commentsCount == 0
+        && (!('truthAfterDecision' in incoming()) || incoming().truthAfterDecision == null)
+        && (!('truthUpdatedAt' in incoming()) || incoming().truthUpdatedAt == null)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().isAnonymous == true || incoming().authorId == request.auth.uid)
+        // Atomicity Guarantee: must write private situationOwners/{situationId} in same batch/tx
+        && getAfter(/databases/$(database)/documents/situationOwners/$(situationId)).data.ownerId == request.auth.uid;
+
+      allow update: if isValidId(situationId)
+        && isVerifiedUser()
+        && isValidSituation(incoming())
+        && incoming().id == existing().id
+        && incoming().authorId == existing().authorId
+        && incoming().isAnonymous == existing().isAnonymous
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Author edits title/content/category (only while not removed)
+          (isSituationOwner(situationId)
+            && isNotSuspended()
+            && existing().status != 'removed'
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'categoryId', 'updatedAt']))
+          ||
+          // Action 2: Author adds/updates Truth After Decision
+          (isSituationOwner(situationId)
+            && isNotSuspended()
+            && existing().status != 'removed'
+            && incoming().status == existing().status
+            && incoming().truthUpdatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['truthAfterDecision', 'truthUpdatedAt', 'updatedAt']))
+          ||
+          // Action 3: Voter atomically adjusts vote counters (+/- 1)
+          (isNotSuspended()
+            && existing().status == 'published'
+            && incoming().status == existing().status
+            && isValidVoteCounterDelta()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['confrontCount', 'walkAwayCount', 'clarifyCount', 'totalVotes', 'updatedAt'])
+            && (
+              existsAfter(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid)) ||
+              exists(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+            ))
+          ||
+          // Action 4: Commenter/Moderator atomically adjusts commentsCount (+/- 1)
+          (existing().status == 'published'
+            && (incoming().commentsCount - existing().commentsCount) >= -1
+            && (incoming().commentsCount - existing().commentsCount) <= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt']))
+          ||
+          // Action 5: Admin moderation status change (published / hidden / removed)
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(situationId)
+        && isVerifiedUser()
+        && (isSituationOwner(situationId) || isAdmin());
+
+      // -----------------------------------------------------------------------
+      // 3a. Votes Subcollection (1 vote per user per situation)
+      // -----------------------------------------------------------------------
+      match /votes/{voteUserId} {
+        allow get: if isValidId(situationId) && isValidId(voteUserId) && (isOwner(voteUserId) || isAdmin());
+        allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+
+        allow create: if isValidId(situationId)
+          && isValidId(voteUserId)
+          && isVerifiedUser()
+          && isNotSuspended()
+          && isOwner(voteUserId)
+          && isValidVote(incoming())
+          && incoming().userId == request.auth.uid
+          && incoming().situationId == situationId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/situations/$(situationId))
+          && get(/databases/$(database)/documents/situations/$(situationId)).data.status == 'published';
+
+        allow update: if isValidId(situationId)
+          && isValidId(voteUserId)
+          && isVerifiedUser()
+          && isNotSuspended()
+          && isOwner(voteUserId)
+          && isValidVote(incoming())
+          && incoming().userId == existing().userId
+          && incoming().situationId == existing().situationId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['choice', 'updatedAt']);
+
+        allow delete: if isValidId(situationId)
+          && isValidId(voteUserId)
+          && isVerifiedUser()
+          && (isOwner(voteUserId) || isAdmin());
+      }
+
+      // -----------------------------------------------------------------------
+      // 3b. Comments & Threaded Replies Subcollection
+      // -----------------------------------------------------------------------
+      match /comments/{commentId} {
+        allow get: if isValidId(situationId) && isValidId(commentId) && (
+          existing().status == 'published' ||
+          isOwner(existing().authorId) ||
+          isAdmin()
+        );
+
+        allow list: if existing().status == 'published'
+          || (isSignedIn() && existing().authorId == request.auth.uid)
+          || isAdmin();
+
+        allow create: if isValidId(situationId)
+          && isValidId(commentId)
+          && isVerifiedUser()
+          && isNotSuspended()
+          && isValidComment(incoming())
+          && incoming().id == commentId
+          && incoming().situationId == situationId
+          && incoming().authorId == request.auth.uid
+          && incoming().status == 'published'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/situations/$(situationId))
+          && get(/databases/$(database)/documents/situations/$(situationId)).data.status == 'published';
+
+        allow update: if isValidId(situationId)
+          && isValidId(commentId)
+          && isVerifiedUser()
+          && isValidComment(incoming())
+          && incoming().id == existing().id
+          && incoming().situationId == existing().situationId
+          && incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isOwner(existing().authorId)
+              && isNotSuspended()
+              && existing().status != 'removed'
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt']))
+            ||
+            (isAdmin()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(situationId)
+          && isValidId(commentId)
+          && isVerifiedUser()
+          && (isOwner(existing().authorId) || isAdmin());
+      }
+
+      // -----------------------------------------------------------------------
+      // 3c. Truth Update Subscribers Subcollection
+      // -----------------------------------------------------------------------
+      match /subscribers/{subUserId} {
+        allow get: if isValidId(situationId) && isValidId(subUserId) && (isOwner(subUserId) || isSituationOwner(situationId) || isAdmin());
+        allow list: if isSituationOwner(situationId) || isAdmin();
+
+        allow create: if isValidId(situationId)
+          && isValidId(subUserId)
+          && isVerifiedUser()
+          && isOwner(subUserId)
+          && isValidSubscriber(incoming())
+          && incoming().userId == request.auth.uid
+          && incoming().situationId == situationId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/situations/$(situationId));
+
+        allow update: if false;
+
+        allow delete: if isValidId(situationId)
+          && isValidId(subUserId)
+          && isVerifiedUser()
+          && (isOwner(subUserId) || isAdmin());
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Private Situation Ownership Map (Enables True Anonymity)
+    // -------------------------------------------------------------------------
+    match /situationOwners/{situationId} {
+      allow get: if isValidId(situationId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(situationId)
+        && isVerifiedUser()
+        && isNotSuspended()
+        && isValidSituationOwner(incoming())
+        && incoming().situationId == situationId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/situations/$(situationId));
+
+      allow update: if false;
+
+      allow delete: if isValidId(situationId)
+        && isVerifiedUser()
+        && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Private Per-User Subcollections (Saved, Vote Index, Notifications)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /saved/{situationId} {
+        allow get: if isValidId(userId) && isValidId(situationId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId)
+          && isValidId(situationId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidSavedSituation(incoming())
+          && incoming().userId == request.auth.uid
+          && incoming().situationId == situationId
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId) && isValidId(situationId) && isVerifiedUser() && isOwner(userId);
+      }
+
+      match /myVotes/{situationId} {
+        allow get: if isValidId(userId) && isValidId(situationId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId)
+          && isValidId(situationId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidUserVoteIndex(incoming())
+          && incoming().userId == request.auth.uid
+          && incoming().situationId == situationId
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(situationId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidUserVoteIndex(incoming())
+          && incoming().userId == existing().userId
+          && incoming().situationId == existing().situationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['choice', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(situationId) && isVerifiedUser() && isOwner(userId);
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId)
+          && isValidId(notificationId)
+          && isVerifiedUser()
+          && isValidNotification(incoming())
+          && incoming().id == notificationId
+          && incoming().recipientId == userId
+          && incoming().isRead == false
+          && incoming().createdAt == request.time
+          && (
+            // Regular user triggers vote/comment/reply/truth_update alert for another user
+            (incoming().type in ['vote', 'comment', 'reply', 'truth_update']
+              && userId != request.auth.uid
+              && (!('actorId' in incoming()) || incoming().actorId == null || incoming().actorId == request.auth.uid))
+            ||
+            // Admin triggers moderation notification
+            (incoming().type == 'moderation' && isAdmin())
+          );
+
+        allow update: if isValidId(userId)
+          && isValidId(notificationId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidNotification(incoming())
+          && incoming().recipientId == existing().recipientId
+          && incoming().type == existing().type
+          && incoming().createdAt == existing().createdAt
+          && incoming().isRead == true
+          && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+
+        allow delete: if isValidId(userId) && isValidId(notificationId) && isVerifiedUser() && isOwner(userId);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Abusive Content Reports (Moderation Queue)
+    // -------------------------------------------------------------------------
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (existing().reporterId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().reporterId == request.auth.uid);
+
+      allow create: if isValidId(reportId)
+        && isVerifiedUser()
+        && isNotSuspended()
+        && isValidReport(incoming())
+        && incoming().id == reportId
+        && incoming().reporterId == request.auth.uid
+        && incoming().status == 'pending'
+        && (!('reviewedBy' in incoming()) || incoming().reviewedBy == null)
+        && (!('reviewedAt' in incoming()) || incoming().reviewedAt == null)
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/situations/$(incoming().situationId));
+
+      allow update: if isValidId(reportId)
+        && isAdmin()
+        && isValidReport(incoming())
+        && incoming().id == existing().id
+        && incoming().reporterId == existing().reporterId
+        && incoming().targetType == existing().targetType
+        && incoming().situationId == existing().situationId
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending'
+        && incoming().status in ['reviewed_removed', 'dismissed']
+        && incoming().reviewedBy == request.auth.uid
+        && incoming().reviewedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt']);
+
+      allow delete: if isValidId(reportId) && isAdmin();
+    }
+  }
+}

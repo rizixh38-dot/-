@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "Profile": {
+      "title": "Profile",
+      "description": "Public user profile without PII (no email or phone).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 30, "pattern": "^[a-zA-Z0-9_]{3,30}$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "bio": { "type": "string", "maxLength": 300 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "preferredLanguage": { "type": "string", "enum": ["ar", "en", "fr"] },
+        "isSuspended": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "username", "displayName", "bio", "preferredLanguage", "isSuspended", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted admin role registry keyed by user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "Situation": {
+      "title": "Situation",
+      "description": "Real-life dilemma shared with the community. Anonymous posts strip author identity fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorUsername": { "type": "string", "maxLength": 30 },
+        "authorDisplayName": { "type": "string", "maxLength": 50 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 500 },
+        "categoryId": { "type": "string", "enum": ["work", "family", "relationships", "friendship", "money", "study", "ethics", "other"] },
+        "title": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "content": { "type": "string", "minLength": 15, "maxLength": 3000 },
+        "isAnonymous": { "type": "boolean" },
+        "truthAfterDecision": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "truthUpdatedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["published", "hidden", "removed"] },
+        "confrontCount": { "type": "integer" },
+        "walkAwayCount": { "type": "integer" },
+        "clarifyCount": { "type": "integer" },
+        "totalVotes": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "authorId",
+        "categoryId",
+        "title",
+        "content",
+        "isAnonymous",
+        "status",
+        "confrontCount",
+        "walkAwayCount",
+        "clarifyCount",
+        "totalVotes",
+        "commentsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SituationOwner": {
+      "title": "SituationOwner",
+      "description": "Private ownership mapping enabling true anonymity on public situation documents.",
+      "type": "object",
+      "properties": {
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["situationId", "ownerId", "createdAt"]
+    },
+    "Vote": {
+      "title": "Vote",
+      "description": "Single vote per user per situation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "choice": { "type": "string", "enum": ["confront", "walk_away", "clarify"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "situationId", "choice", "createdAt", "updatedAt"]
+    },
+    "UserVoteIndex": {
+      "title": "UserVoteIndex",
+      "description": "Private per-user vote lookup for instant feed state and quota efficiency.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "choice": { "type": "string", "enum": ["confront", "walk_away", "clarify"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "situationId", "choice", "updatedAt"]
+    },
+    "Subscriber": {
+      "title": "Subscriber",
+      "description": "Users who voted or saved a situation and want Truth After Decision alerts.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "situationId", "createdAt"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "Discussion comment or threaded reply on a situation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorUsername": { "type": "string", "maxLength": 30 },
+        "authorDisplayName": { "type": "string", "maxLength": 50 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 500 },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["published", "hidden", "removed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "situationId", "authorId", "authorUsername", "authorDisplayName", "content", "status", "createdAt", "updatedAt"]
+    },
+    "SavedSituation": {
+      "title": "SavedSituation",
+      "description": "Private bookmark record for a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "situationId", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification for votes, comments, replies, truth updates, and moderation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 60 },
+        "situationId": { "type": "string", "maxLength": 128 },
+        "situationTitle": { "type": "string", "maxLength": 160 },
+        "commentId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["vote", "comment", "reply", "truth_update", "moderation"] },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientId", "situationTitle", "type", "isRead", "createdAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Abusive content report submitted for admin review.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["situation", "comment"] },
+        "situationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "commentId": { "type": "string", "maxLength": 128 },
+        "targetExcerpt": { "type": "string", "maxLength": 200 },
+        "reason": { "type": "string", "enum": ["spam", "harassment", "hate_speech", "misinformation", "inappropriate", "other"] },
+        "details": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "reviewed_removed", "dismissed"] },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reporterId", "targetType", "situationId", "targetExcerpt", "reason", "details", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/profiles/{userId}": {
+      "schema": { "$ref": "#/entities/Profile" },
+      "description": "Public user profiles (PII-free)."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted admin UID registry."
+    },
+    "/situations/{situationId}": {
+      "schema": { "$ref": "#/entities/Situation" },
+      "description": "Community life dilemma situations with aggregated vote/comment counts."
+    },
+    "/situationOwners/{situationId}": {
+      "schema": { "$ref": "#/entities/SituationOwner" },
+      "description": "Private ownership index protecting identity of anonymous situation authors."
+    },
+    "/situations/{situationId}/votes/{userId}": {
+      "schema": { "$ref": "#/entities/Vote" },
+      "description": "One vote per user per situation."
+    },
+    "/situations/{situationId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Comments and threaded replies on a situation."
+    },
+    "/situations/{situationId}/subscribers/{userId}": {
+      "schema": { "$ref": "#/entities/Subscriber" },
+      "description": "Users interested in Truth After Decision updates on a situation."
+    },
+    "/users/{userId}/saved/{situationId}": {
+      "schema": { "$ref": "#/entities/SavedSituation" },
+      "description": "Private saved situations (bookmarks)."
+    },
+    "/users/{userId}/myVotes/{situationId}": {
+      "schema": { "$ref": "#/entities/UserVoteIndex" },
+      "description": "Private index of a user's votes across situations."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Private per-user notifications inbox."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Abusive content reports reviewed by admins."
+    }
+  }
+}
