@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Compass,
@@ -24,12 +24,14 @@ import {
 import { I18nProvider, useI18n } from '@/src/i18n/I18nContext';
 import { getCategoryLabel } from '@/src/i18n/translations';
 import { AuthProvider, useAuth } from '@/src/context/AuthContext';
+import { DocumentSnapshot } from 'firebase/firestore';
 import {
   castOrChangeVote,
   createSituation,
   deleteSituation,
-  fetchPublishedSituations,
+  fetchPublishedSituationsPage,
   fetchSituationById,
+  fetchSituationsByIds,
   fetchUserOwnershipIds,
   fetchUserSavedSet,
   fetchUserVotesMap,
@@ -40,6 +42,7 @@ import {
   updateSituation,
 } from '@/src/services/situationsService';
 import {
+  fetchOlderNotifications,
   markAllNotificationsRead,
   markNotificationRead,
   subscribeNotifications,
@@ -81,14 +84,23 @@ function AppShell() {
   const [view, setView] = useState<ViewKey>('home');
   const [selectedSituationId, setSelectedSituationId] = useState<string | null>(null);
   const [situations, setSituations] = useState<Situation[]>([]);
+  const [feedCursor, setFeedCursor] = useState<DocumentSnapshot | null>(null);
+  const [hasMoreFeed, setHasMoreFeed] = useState(false);
+  const [loadingMoreFeed, setLoadingMoreFeed] = useState(false);
   const [loadingFeed, setLoadingFeed] = useState(true);
   const [feedError, setFeedError] = useState<string | null>(null);
 
-  // User-scoped state (loaded in single batched queries, zero N+1!)
+  // User-scoped state (bounded single queries, zero N+1!)
   const [ownershipIds, setOwnershipIds] = useState<Set<string>>(new Set());
   const [myVotesMap, setMyVotesMap] = useState<Map<string, VoteChoice>>(new Map());
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [olderNotifications, setOlderNotifications] = useState<NotificationItem[]>([]);
+  const [notifCursor, setNotifCursor] = useState<DocumentSnapshot | null>(null);
+  const [hasMoreNotifs, setHasMoreNotifs] = useState(false);
+  const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
+  const loadedOlderNotifsRef = useRef(false);
+  const attemptedHydrateIdsRef = useRef<Set<string>>(new Set());
 
   // Filters & search
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
@@ -118,14 +130,45 @@ function AppShell() {
     setLoadingFeed(true);
     setFeedError(null);
     try {
-      const list = await fetchPublishedSituations();
-      setSituations(list);
+      const page = await fetchPublishedSituationsPage({
+        categoryId: selectedCategory,
+        sortBy,
+      });
+      setSituations(page.items);
+      setFeedCursor(page.lastDoc);
+      setHasMoreFeed(page.hasMore);
     } catch {
       setFeedError(t('errGeneric'));
     } finally {
       setLoadingFeed(false);
     }
-  }, [t]);
+  }, [selectedCategory, sortBy, t]);
+
+  const handleLoadMoreFeed = useCallback(async () => {
+    if (!feedCursor || loadingMoreFeed) return;
+    setLoadingMoreFeed(true);
+    try {
+      const page = await fetchPublishedSituationsPage({
+        categoryId: selectedCategory,
+        sortBy,
+        cursor: feedCursor,
+      });
+      setSituations((prev) => {
+        const seen = new Set(prev.map((s) => s.id));
+        const next = [...prev];
+        page.items.forEach((s) => {
+          if (!seen.has(s.id)) next.push(s);
+        });
+        return next;
+      });
+      setFeedCursor(page.lastDoc);
+      setHasMoreFeed(page.hasMore);
+    } catch {
+      notify(t('errGeneric'), 'error');
+    } finally {
+      setLoadingMoreFeed(false);
+    }
+  }, [feedCursor, loadingMoreFeed, selectedCategory, sortBy, notify, t]);
 
   useEffect(() => {
     void loadFeed();
@@ -149,6 +192,11 @@ function AppShell() {
       setMyVotesMap(new Map());
       setSavedIds(new Set());
       setNotifications([]);
+      setOlderNotifications([]);
+      setNotifCursor(null);
+      setHasMoreNotifs(false);
+      loadedOlderNotifsRef.current = false;
+      attemptedHydrateIdsRef.current.clear();
       return;
     }
 
@@ -167,9 +215,73 @@ function AppShell() {
         console.warn('Could not load user indexes:', err);
       });
 
-    const unsub = subscribeNotifications(uid, setNotifications);
+    const unsub = subscribeNotifications(uid, (items, lastDoc, hasMore) => {
+      setNotifications(items);
+      if (!loadedOlderNotifsRef.current) {
+        setNotifCursor(lastDoc);
+        setHasMoreNotifs(hasMore);
+      }
+    });
     return unsub;
   }, [authReady, user]);
+
+  // Lazy-fetch missing owned/saved situation documents only once per ID when Profile or Saved filter is opened
+  useEffect(() => {
+    if (!user || (view !== 'profile' && !onlySaved)) return;
+    const loadedIds = new Set(situations.map((s) => s.id));
+    const targetIds = [
+      ...(view === 'profile' ? Array.from(ownershipIds) : []),
+      ...Array.from(savedIds),
+    ].filter((id) => !loadedIds.has(id) && !attemptedHydrateIdsRef.current.has(id));
+
+    if (targetIds.length === 0) return;
+    targetIds.forEach((id) => attemptedHydrateIdsRef.current.add(id));
+
+    fetchSituationsByIds(targetIds)
+      .then((fetched) => {
+        if (fetched.length === 0) return;
+        setSituations((prev) => {
+          const seen = new Set(prev.map((s) => s.id));
+          const next = [...prev];
+          fetched.forEach((item) => {
+            if (!seen.has(item.id)) next.push(item);
+          });
+          return next;
+        });
+      })
+      .catch(() => {
+        // non-blocking
+      });
+  }, [user, view, onlySaved, ownershipIds, savedIds, situations]);
+
+  const allNotifications = useMemo(() => {
+    if (olderNotifications.length === 0) return notifications;
+    const seen = new Set(notifications.map((n) => n.id));
+    return [...notifications, ...olderNotifications.filter((n) => !seen.has(n.id))];
+  }, [notifications, olderNotifications]);
+
+  const handleLoadMoreNotifications = useCallback(async () => {
+    if (!user || !notifCursor || loadingMoreNotifs) return;
+    setLoadingMoreNotifs(true);
+    try {
+      const page = await fetchOlderNotifications(user.uid, notifCursor);
+      loadedOlderNotifsRef.current = true;
+      setOlderNotifications((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const next = [...prev];
+        page.items.forEach((n) => {
+          if (!seen.has(n.id)) next.push(n);
+        });
+        return next;
+      });
+      setNotifCursor(page.lastDoc);
+      setHasMoreNotifs(page.hasMore);
+    } catch {
+      notify(t('errGeneric'), 'error');
+    } finally {
+      setLoadingMoreNotifs(false);
+    }
+  }, [user, notifCursor, loadingMoreNotifs, notify, t]);
 
   // Sync preferred language from profile once loaded
   useEffect(() => {
@@ -277,7 +389,12 @@ function AppShell() {
       }
       setVotingId(situation.id);
       try {
-        const updatedCounts = await castOrChangeVote({ situation, profile, choice });
+        const updatedCounts = await castOrChangeVote({
+          situation,
+          profile,
+          choice,
+          alreadySubscribed: savedIds.has(situation.id),
+        });
         setMyVotesMap((prev) => {
           const next = new Map(prev);
           next.set(situation.id, choice);
@@ -292,7 +409,7 @@ function AppShell() {
         setVotingId(null);
       }
     },
-    [profile, notify, t]
+    [profile, savedIds, notify, t]
   );
 
   const handleRemoveVote = useCallback(
@@ -335,6 +452,7 @@ function AppShell() {
           userId: user.uid,
           situationId: situation.id,
           currentlySaved,
+          alreadyVoted: myVotesMap.has(situation.id),
         });
         setSavedIds((prev) => {
           const next = new Set(prev);
@@ -346,7 +464,7 @@ function AppShell() {
         notify(t('errGeneric'), 'error');
       }
     },
-    [user, savedIds, notify, t]
+    [user, savedIds, myVotesMap, notify, t]
   );
 
   const handleShare = useCallback(
@@ -462,19 +580,20 @@ function AppShell() {
     if (!profile) return;
     setSeeding(true);
     try {
-      await seedStarterSituations(profile);
+      const createdIds = await seedStarterSituations(profile);
       await loadFeed();
-      if (user) {
-        const owners = await fetchUserOwnershipIds(user.uid);
-        setOwnershipIds(owners);
-      }
+      setOwnershipIds((prev) => {
+        const next = new Set(prev);
+        createdIds.forEach((id) => next.add(id));
+        return next;
+      });
       notify(t('seedingDone'));
     } catch {
       notify(t('errGeneric'), 'error');
     } finally {
       setSeeding(false);
     }
-  }, [profile, user, loadFeed, notify, t]);
+  }, [profile, loadFeed, notify, t]);
 
   const cycleLanguage = () => {
     const order: LanguageCode[] = ['ar', 'en', 'fr'];
@@ -795,6 +914,20 @@ function AppShell() {
                         }}
                       />
                     ))}
+
+                    {hasMoreFeed && (
+                      <div className="pt-2 text-center">
+                        <button
+                          type="button"
+                          disabled={loadingMoreFeed}
+                          onClick={() => void handleLoadMoreFeed()}
+                          className="inline-flex items-center gap-2 min-h-[42px] px-6 rounded-xl bg-white border border-[#E6E3F0] text-sm font-medium text-[#5A6072] hover:bg-[#F7F6FB] hover:text-[#1E2230] disabled:opacity-60 transition-colors"
+                        >
+                          {loadingMoreFeed && <Loader2 className="w-4 h-4 animate-spin" />}
+                          <span>{t('loadMore')}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -867,7 +1000,10 @@ function AppShell() {
 
             {view === 'notifications' && user && (
               <NotificationsView
-                items={notifications}
+                items={allNotifications}
+                hasMore={hasMoreNotifs}
+                loadingMore={loadingMoreNotifs}
+                onLoadMore={() => void handleLoadMoreNotifications()}
                 onOpenSituation={async (item) => {
                   if (!item.isRead) {
                     await markNotificationRead(user.uid, item.id);
@@ -877,7 +1013,7 @@ function AppShell() {
                   }
                 }}
                 onMarkAllRead={async () => {
-                  await markAllNotificationsRead(user.uid, notifications);
+                  await markAllNotificationsRead(user.uid, allNotifications);
                 }}
               />
             )}

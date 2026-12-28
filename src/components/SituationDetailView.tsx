@@ -27,10 +27,11 @@ import { useI18n } from '@/src/i18n/I18nContext';
 import { getCategoryLabel } from '@/src/i18n/translations';
 import { formatRelativeTime } from '@/src/utils/votes';
 import { validateComment } from '@/src/utils/validation';
+import { DocumentSnapshot } from 'firebase/firestore';
 import {
   addComment,
   deleteComment,
-  fetchComments,
+  fetchCommentsPage,
 } from '@/src/services/commentsService';
 import { VotePanel } from './VotePanel';
 import { EmptyState, ErrorBanner, LoadingState } from './FeedbackStates';
@@ -89,6 +90,9 @@ export function SituationDetailView({
   const ReplyIcon = isRTL ? CornerDownLeft : CornerDownRight;
 
   const [comments, setComments] = useState<CommentItem[]>([]);
+  const [commentsCursor, setCommentsCursor] = useState<DocumentSnapshot | null>(null);
+  const [hasMoreComments, setHasMoreComments] = useState(false);
+  const [loadingMoreComments, setLoadingMoreComments] = useState(false);
   const [loadingComments, setLoadingComments] = useState(true);
   const [commentsError, setCommentsError] = useState<string | null>(null);
   const [newComment, setNewComment] = useState('');
@@ -105,14 +109,41 @@ export function SituationDetailView({
     setLoadingComments(true);
     setCommentsError(null);
     try {
-      const list = await fetchComments(situation.id);
-      setComments(list);
+      const page = await fetchCommentsPage({ situationId: situation.id });
+      setComments(page.items);
+      setCommentsCursor(page.lastDoc);
+      setHasMoreComments(page.hasMore);
     } catch {
       setCommentsError(t('errGeneric'));
     } finally {
       setLoadingComments(false);
     }
   }, [situation.id, t]);
+
+  const handleLoadMoreComments = useCallback(async () => {
+    if (!commentsCursor || loadingMoreComments) return;
+    setLoadingMoreComments(true);
+    try {
+      const page = await fetchCommentsPage({
+        situationId: situation.id,
+        cursor: commentsCursor,
+      });
+      setComments((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        const next = [...prev];
+        page.items.forEach((c) => {
+          if (!seen.has(c.id)) next.push(c);
+        });
+        return next;
+      });
+      setCommentsCursor(page.lastDoc);
+      setHasMoreComments(page.hasMore);
+    } catch {
+      onNotify(t('errGeneric'), 'error');
+    } finally {
+      setLoadingMoreComments(false);
+    }
+  }, [commentsCursor, loadingMoreComments, situation.id, onNotify, t]);
 
   useEffect(() => {
     void loadComments();
@@ -617,6 +648,20 @@ export function SituationDetailView({
                 </div>
               );
             })}
+
+            {hasMoreComments && (
+              <div className="pt-4 text-center">
+                <button
+                  type="button"
+                  disabled={loadingMoreComments}
+                  onClick={() => void handleLoadMoreComments()}
+                  className="inline-flex items-center gap-2 min-h-[40px] px-5 rounded-xl bg-[#F7F6FB] border border-[#E6E3F0] text-xs font-medium text-[#5A6072] hover:bg-[#F1EFF7] hover:text-[#1E2230] disabled:opacity-60"
+                >
+                  {loadingMoreComments && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{t('loadMore')}</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>

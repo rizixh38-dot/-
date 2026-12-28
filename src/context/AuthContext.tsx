@@ -82,6 +82,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           firebaseUser.photoURL && firebaseUser.photoURL.length <= 500
             ? firebaseUser.photoURL
             : null;
+        const now = new Date();
         await setDoc(profileRef, {
           id: firebaseUser.uid,
           username,
@@ -93,10 +94,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        const created = await getDoc(profileRef);
-        if (created.exists()) {
-          setProfile(docToProfile(created.id, created.data()));
-        }
+        setProfile({
+          id: firebaseUser.uid,
+          username,
+          displayName,
+          bio: '',
+          avatarUrl,
+          preferredLanguage: 'ar',
+          isSuspended: false,
+          createdAt: now,
+          updatedAt: now,
+        });
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `profiles/${firebaseUser.uid}`);

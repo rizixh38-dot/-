@@ -49,6 +49,7 @@
         "clarifyCount": { "type": "integer" },
         "totalVotes": { "type": "integer" },
         "commentsCount": { "type": "integer" },
+        "lastCommentId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

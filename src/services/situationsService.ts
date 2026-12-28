@@ -1,16 +1,18 @@
 import {
+  DocumentSnapshot,
+  QueryConstraint,
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
-  increment,
   limit,
   orderBy,
   query,
   runTransaction,
   serverTimestamp,
-  setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -22,6 +24,16 @@ import {
   VoteChoice,
 } from '@/src/types/database';
 import { OperationType, db, handleFirestoreError } from '@/src/lib/firebase';
+
+export const FEED_PAGE_SIZE = 15;
+const USER_INDEX_LIMIT = 100;
+const TRUTH_BATCH_CHUNK = 400;
+
+export interface PaginatedResult<T> {
+  items: T[];
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}
 
 function toDate(v: unknown): Date | null {
   if (v && typeof v === 'object' && 'toDate' in v && typeof v.toDate === 'function') {
@@ -55,32 +67,38 @@ export function docToSituation(id: string, data: Record<string, unknown>): Situa
   };
 }
 
-export async function fetchPublishedSituations(): Promise<Situation[]> {
+export async function fetchPublishedSituationsPage(params: {
+  categoryId: CategoryId | 'all';
+  sortBy: 'latest' | 'most_voted';
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<PaginatedResult<Situation>> {
+  const { categoryId, sortBy, pageSize = FEED_PAGE_SIZE, cursor = null } = params;
+  const sortField = sortBy === 'most_voted' ? 'totalVotes' : 'createdAt';
+
+  const constraints: QueryConstraint[] = [where('status', '==', 'published')];
+  if (categoryId !== 'all') {
+    constraints.push(where('categoryId', '==', categoryId));
+  }
+  constraints.push(orderBy(sortField, 'desc'));
+  constraints.push(orderBy(documentId(), 'desc'));
+  if (cursor) {
+    constraints.push(startAfter(cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
   try {
-    const q = query(
-      collection(db, 'situations'),
-      where('status', '==', 'published'),
-      orderBy('createdAt', 'desc'),
-      limit(60)
-    );
+    const q = query(collection(db, 'situations'), ...constraints);
     const snap = await getDocs(q);
-    return snap.docs.map((d) => docToSituation(d.id, d.data()));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => docToSituation(d.id, d.data())),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
   } catch (err) {
-    // Fallback without orderBy in case composite index is still building
-    try {
-      const qFallback = query(
-        collection(db, 'situations'),
-        where('status', '==', 'published'),
-        limit(60)
-      );
-      const snap = await getDocs(qFallback);
-      const items = snap.docs.map((d) => docToSituation(d.id, d.data()));
-      return items.sort(
-        (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
-      );
-    } catch (innerErr) {
-      handleFirestoreError(innerErr, OperationType.LIST, 'situations');
-    }
+    handleFirestoreError(err, OperationType.LIST, 'situations');
   }
 }
 
@@ -94,12 +112,27 @@ export async function fetchSituationById(id: string): Promise<Situation | null> 
   }
 }
 
+export async function fetchSituationsByIds(ids: string[]): Promise<Situation[]> {
+  if (ids.length === 0) return [];
+  const unique = Array.from(new Set(ids)).slice(0, 30);
+  try {
+    const snaps = await Promise.all(
+      unique.map((id) => getDoc(doc(db, 'situations', id)))
+    );
+    return snaps
+      .filter((s) => s.exists())
+      .map((s) => docToSituation(s.id, s.data() as Record<string, unknown>));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'situations');
+  }
+}
+
 export async function fetchUserOwnershipIds(uid: string): Promise<Set<string>> {
   try {
     const q = query(
       collection(db, 'situationOwners'),
       where('ownerId', '==', uid),
-      limit(100)
+      limit(USER_INDEX_LIMIT)
     );
     const snap = await getDocs(q);
     return new Set(snap.docs.map((d) => String(d.data().situationId ?? d.id)));
@@ -110,7 +143,7 @@ export async function fetchUserOwnershipIds(uid: string): Promise<Set<string>> {
 
 export async function fetchUserVotesMap(uid: string): Promise<Map<string, VoteChoice>> {
   try {
-    const q = query(collection(db, 'users', uid, 'myVotes'), limit(200));
+    const q = query(collection(db, 'users', uid, 'myVotes'), limit(USER_INDEX_LIMIT));
     const snap = await getDocs(q);
     const map = new Map<string, VoteChoice>();
     snap.docs.forEach((d) => {
@@ -127,7 +160,7 @@ export async function fetchUserVotesMap(uid: string): Promise<Map<string, VoteCh
 
 export async function fetchUserSavedSet(uid: string): Promise<Set<string>> {
   try {
-    const q = query(collection(db, 'users', uid, 'saved'), limit(200));
+    const q = query(collection(db, 'users', uid, 'saved'), limit(USER_INDEX_LIMIT));
     const snap = await getDocs(q);
     return new Set(snap.docs.map((d) => d.id));
   } catch (err) {
@@ -207,26 +240,55 @@ export async function saveTruthAfterDecision(params: {
   actorProfile: Profile;
 }): Promise<void> {
   const ref = doc(db, 'situations', params.situation.id);
+  let subscriberIds: string[] = [];
+
   try {
-    await updateDoc(ref, {
-      truthAfterDecision: params.truthText.trim(),
-      truthUpdatedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    const subsSnap = await getDocs(
+      query(collection(db, 'situations', params.situation.id, 'subscribers'), limit(200))
+    );
+    subscriberIds = subsSnap.docs
+      .map((d) => d.id)
+      .filter((id) => id !== params.actorProfile.id);
+  } catch (subsErr) {
+    console.warn('Could not load truth subscribers:', subsErr);
+  }
+
+  // Batch truth update + first chunk of subscriber notifications atomically
+  const firstChunk = subscriberIds.slice(0, TRUTH_BATCH_CHUNK);
+  const firstBatch = writeBatch(db);
+  firstBatch.update(ref, {
+    truthAfterDecision: params.truthText.trim(),
+    truthUpdatedAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  firstChunk.forEach((recipientId) => {
+    const notifRef = doc(collection(db, 'users', recipientId, 'notifications'));
+    firstBatch.set(notifRef, {
+      id: notifRef.id,
+      recipientId,
+      actorId: params.situation.isAnonymous ? null : params.actorProfile.id,
+      actorName: params.situation.isAnonymous ? null : params.actorProfile.displayName,
+      situationId: params.situation.id,
+      situationTitle: params.situation.title.slice(0, 160),
+      commentId: null,
+      type: 'truth_update',
+      isRead: false,
+      createdAt: serverTimestamp(),
     });
+  });
+
+  try {
+    await firstBatch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `situations/${params.situation.id}`);
   }
 
-  // Notify subscribers (voters & savers) without revealing anonymous author identity
-  try {
-    const subsSnap = await getDocs(
-      query(collection(db, 'situations', params.situation.id, 'subscribers'), limit(50))
-    );
+  // Commit any remaining notification chunks if > TRUTH_BATCH_CHUNK
+  for (let i = TRUTH_BATCH_CHUNK; i < subscriberIds.length; i += TRUTH_BATCH_CHUNK) {
+    const chunk = subscriberIds.slice(i, i + TRUTH_BATCH_CHUNK);
     const batch = writeBatch(db);
-    let added = 0;
-    subsSnap.docs.forEach((subDoc) => {
-      const recipientId = subDoc.id;
-      if (recipientId === params.actorProfile.id) return;
+    chunk.forEach((recipientId) => {
       const notifRef = doc(collection(db, 'users', recipientId, 'notifications'));
       batch.set(notifRef, {
         id: notifRef.id,
@@ -240,13 +302,12 @@ export async function saveTruthAfterDecision(params: {
         isRead: false,
         createdAt: serverTimestamp(),
       });
-      added++;
     });
-    if (added > 0) {
+    try {
       await batch.commit();
+    } catch (err) {
+      console.warn('Could not notify remaining subscribers chunk:', err);
     }
-  } catch (notifErr) {
-    console.warn('Could not notify all truth subscribers:', notifErr);
   }
 }
 
@@ -261,24 +322,18 @@ export async function deleteSituation(situationId: string): Promise<void> {
   }
 }
 
-function fieldForChoice(choice: VoteChoice): 'confrontCount' | 'walkAwayCount' | 'clarifyCount' {
-  if (choice === 'confront') return 'confrontCount';
-  if (choice === 'walk_away') return 'walkAwayCount';
-  return 'clarifyCount';
-}
-
 export async function castOrChangeVote(params: {
   situation: Situation;
   profile: Profile;
   choice: VoteChoice;
+  alreadySubscribed?: boolean;
 }): Promise<{ confrontCount: number; walkAwayCount: number; clarifyCount: number; totalVotes: number }> {
-  const { situation, profile, choice } = params;
+  const { situation, profile, choice, alreadySubscribed = false } = params;
   const sitRef = doc(db, 'situations', situation.id);
   const voteRef = doc(db, 'situations', situation.id, 'votes', profile.id);
   const idxRef = doc(db, 'users', profile.id, 'myVotes', situation.id);
   const subRef = doc(db, 'situations', situation.id, 'subscribers', profile.id);
 
-  let isNewVote = false;
   let updatedCounts = {
     confrontCount: situation.confrontCount,
     walkAwayCount: situation.walkAwayCount,
@@ -293,14 +348,17 @@ export async function castOrChangeVote(params: {
       const sData = sitSnap.data();
 
       const voteSnap = await tx.get(voteRef);
-      const subSnap = await tx.get(subRef);
+      const isNewVote = !voteSnap.exists();
+
+      // Only read subscriber doc when casting a brand-new vote and caller isn't sure
+      const shouldCheckSub = isNewVote && !alreadySubscribed;
+      const subSnap = shouldCheckSub ? await tx.get(subRef) : null;
 
       let confrontCount = Number(sData.confrontCount ?? 0);
       let walkAwayCount = Number(sData.walkAwayCount ?? 0);
       let clarifyCount = Number(sData.clarifyCount ?? 0);
 
-      if (!voteSnap.exists()) {
-        isNewVote = true;
+      if (isNewVote) {
         if (choice === 'confront') confrontCount += 1;
         if (choice === 'walk_away') walkAwayCount += 1;
         if (choice === 'clarify') clarifyCount += 1;
@@ -318,6 +376,35 @@ export async function castOrChangeVote(params: {
           choice,
           updatedAt: serverTimestamp(),
         });
+
+        if (shouldCheckSub && subSnap && !subSnap.exists()) {
+          tx.set(subRef, {
+            userId: profile.id,
+            situationId: situation.id,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        // Batch vote notification inside the same atomic transaction
+        if (
+          !situation.isAnonymous &&
+          situation.authorId !== 'anonymous' &&
+          situation.authorId !== profile.id
+        ) {
+          const notifRef = doc(collection(db, 'users', situation.authorId, 'notifications'));
+          tx.set(notifRef, {
+            id: notifRef.id,
+            recipientId: situation.authorId,
+            actorId: profile.id,
+            actorName: profile.displayName.slice(0, 60),
+            situationId: situation.id,
+            situationTitle: situation.title.slice(0, 160),
+            commentId: null,
+            type: 'vote',
+            isRead: false,
+            createdAt: serverTimestamp(),
+          });
+        }
       } else {
         const oldChoice = voteSnap.data().choice as VoteChoice;
         if (oldChoice === choice) {
@@ -341,16 +428,10 @@ export async function castOrChangeVote(params: {
           choice,
           updatedAt: serverTimestamp(),
         });
-        tx.set(
-          idxRef,
-          {
-            userId: profile.id,
-            situationId: situation.id,
-            choice,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: false }
-        );
+        tx.update(idxRef, {
+          choice,
+          updatedAt: serverTimestamp(),
+        });
       }
 
       const totalVotes = confrontCount + walkAwayCount + clarifyCount;
@@ -362,44 +443,10 @@ export async function castOrChangeVote(params: {
         updatedAt: serverTimestamp(),
       });
 
-      if (!subSnap.exists()) {
-        tx.set(subRef, {
-          userId: profile.id,
-          situationId: situation.id,
-          createdAt: serverTimestamp(),
-        });
-      }
-
       updatedCounts = { confrontCount, walkAwayCount, clarifyCount, totalVotes };
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `situations/${situation.id}/votes/${profile.id}`);
-  }
-
-  // Send notification to non-anonymous author on new vote
-  if (
-    isNewVote &&
-    !situation.isAnonymous &&
-    situation.authorId !== 'anonymous' &&
-    situation.authorId !== profile.id
-  ) {
-    try {
-      const notifRef = doc(collection(db, 'users', situation.authorId, 'notifications'));
-      await setDoc(notifRef, {
-        id: notifRef.id,
-        recipientId: situation.authorId,
-        actorId: profile.id,
-        actorName: profile.displayName.slice(0, 60),
-        situationId: situation.id,
-        situationTitle: situation.title.slice(0, 160),
-        commentId: null,
-        type: 'vote',
-        isRead: false,
-        createdAt: serverTimestamp(),
-      });
-    } catch (err) {
-      console.warn('Vote notification skipped:', err);
-    }
   }
 
   return updatedCounts;
@@ -461,6 +508,7 @@ export async function toggleSaveSituation(params: {
   userId: string;
   situationId: string;
   currentlySaved: boolean;
+  alreadyVoted?: boolean;
 }): Promise<boolean> {
   const savedRef = doc(db, 'users', params.userId, 'saved', params.situationId);
   const subRef = doc(db, 'situations', params.situationId, 'subscribers', params.userId);
@@ -468,34 +516,43 @@ export async function toggleSaveSituation(params: {
     if (params.currentlySaved) {
       await deleteDoc(savedRef);
       return false;
-    } else {
-      await setDoc(savedRef, {
+    }
+
+    // If user already voted, they are already subscribed — avoid redundant read & write
+    if (params.alreadyVoted) {
+      const batch = writeBatch(db);
+      batch.set(savedRef, {
         userId: params.userId,
         situationId: params.situationId,
         createdAt: serverTimestamp(),
       });
-      // Subscribe for Truth After Decision alerts if not already subscribed
-      try {
-        const subSnap = await getDoc(subRef);
-        if (!subSnap.exists()) {
-          await setDoc(subRef, {
-            userId: params.userId,
-            situationId: params.situationId,
-            createdAt: serverTimestamp(),
-          });
-        }
-      } catch {
-        // non-blocking
-      }
+      await batch.commit();
       return true;
     }
+
+    // Check subscriber once and write saved + subscriber atomically in one batch
+    const subSnap = await getDoc(subRef);
+    const batch = writeBatch(db);
+    batch.set(savedRef, {
+      userId: params.userId,
+      situationId: params.situationId,
+      createdAt: serverTimestamp(),
+    });
+    if (!subSnap.exists()) {
+      batch.set(subRef, {
+        userId: params.userId,
+        situationId: params.situationId,
+        createdAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${params.userId}/saved/${params.situationId}`);
   }
 }
 
-// Helper for admin-only starter community seeding (zero fake UI mocks!)
-export async function seedStarterSituations(profile: Profile): Promise<number> {
+export async function seedStarterSituations(profile: Profile): Promise<string[]> {
   const starters: Array<{
     categoryId: CategoryId;
     title: string;
@@ -548,9 +605,11 @@ export async function seedStarterSituations(profile: Profile): Promise<number> {
   ];
 
   const batch = writeBatch(db);
+  const createdIds: string[] = [];
   for (const s of starters) {
     const ref = doc(collection(db, 'situations'));
     const ownerRef = doc(db, 'situationOwners', ref.id);
+    createdIds.push(ref.id);
     batch.set(ref, {
       id: ref.id,
       authorId: s.isAnonymous ? 'anonymous' : profile.id,
@@ -581,10 +640,8 @@ export async function seedStarterSituations(profile: Profile): Promise<number> {
 
   try {
     await batch.commit();
-    return starters.length;
+    return createdIds;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'situations');
   }
 }
-
-export { fieldForChoice, increment };

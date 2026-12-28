@@ -109,7 +109,7 @@ service cloud.firestore {
           'categoryId', 'title', 'content', 'isAnonymous',
           'truthAfterDecision', 'truthUpdatedAt', 'status',
           'confrontCount', 'walkAwayCount', 'clarifyCount', 'totalVotes', 'commentsCount',
-          'createdAt', 'updatedAt'
+          'lastCommentId', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128
@@ -134,6 +134,7 @@ service cloud.firestore {
         && data.clarifyCount is int && data.clarifyCount >= 0
         && data.totalVotes is int && data.totalVotes == (data.confrontCount + data.walkAwayCount + data.clarifyCount)
         && data.commentsCount is int && data.commentsCount >= 0
+        && (!('lastCommentId' in data) || isNullableString(data.lastCommentId, 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -340,22 +341,58 @@ service cloud.firestore {
             && incoming().truthUpdatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly(['truthAfterDecision', 'truthUpdatedAt', 'updatedAt']))
           ||
-          // Action 3: Voter atomically adjusts vote counters (+/- 1)
+          // Action 3: Voter atomically adjusts vote counters (+/- 1) tied to real vote write/change/delete
           (isNotSuspended()
             && existing().status == 'published'
             && incoming().status == existing().status
             && isValidVoteCounterDelta()
             && incoming().diff(existing()).affectedKeys().hasOnly(['confrontCount', 'walkAwayCount', 'clarifyCount', 'totalVotes', 'updatedAt'])
             && (
-              existsAfter(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid)) ||
-              exists(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+              // New vote cast
+              (!exists(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+                && incoming().totalVotes == existing().totalVotes + 1)
+              ||
+              // Existing vote changed to a different choice
+              (exists(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+                && getAfter(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid)).data.choice
+                  != get(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid)).data.choice
+                && incoming().totalVotes == existing().totalVotes)
+              ||
+              // Existing vote removed
+              (exists(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/situations/$(situationId)/votes/$(request.auth.uid))
+                && incoming().totalVotes == existing().totalVotes - 1)
             ))
           ||
-          // Action 4: Commenter/Moderator atomically adjusts commentsCount (+/- 1)
+          // Action 4: Commenter/Moderator atomically adjusts commentsCount (+/- 1) proven by lastCommentId
           (existing().status == 'published'
-            && (incoming().commentsCount - existing().commentsCount) >= -1
-            && (incoming().commentsCount - existing().commentsCount) <= 1
-            && incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt']))
+            && incoming().status == existing().status
+            && ('lastCommentId' in incoming())
+            && isValidId(incoming().lastCommentId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'lastCommentId', 'updatedAt'])
+            && (
+              // Comment added (+1)
+              (isNotSuspended()
+                && incoming().commentsCount == existing().commentsCount + 1
+                && !exists(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId))
+                && existsAfter(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId))
+                && getAfter(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId)).data.authorId == request.auth.uid)
+              ||
+              // Comment deleted (-1) by author or admin
+              (incoming().commentsCount == existing().commentsCount - 1
+                && exists(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId))
+                && !existsAfter(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId))
+                && (get(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId)).data.authorId == request.auth.uid || isAdmin()))
+              ||
+              // Comment soft-removed (-1) by admin moderation
+              (isAdmin()
+                && incoming().commentsCount == existing().commentsCount - 1
+                && exists(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId))
+                && get(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId)).data.status != 'removed'
+                && getAfter(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().lastCommentId)).data.status == 'removed')
+            ))
           ||
           // Action 5: Admin moderation status change (published / hidden / removed)
           (isAdmin()
@@ -430,7 +467,13 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/situations/$(situationId))
-          && get(/databases/$(database)/documents/situations/$(situationId)).data.status == 'published';
+          && get(/databases/$(database)/documents/situations/$(situationId)).data.status == 'published'
+          && (
+            !('parentId' in incoming()) ||
+            incoming().parentId == null ||
+            (isValidId(incoming().parentId) &&
+              exists(/databases/$(database)/documents/situations/$(situationId)/comments/$(incoming().parentId)))
+          );
 
         allow update: if isValidId(situationId)
           && isValidId(commentId)
@@ -570,9 +613,27 @@ service cloud.firestore {
           && incoming().isRead == false
           && incoming().createdAt == request.time
           && (
-            // Regular user triggers vote/comment/reply/truth_update alert for another user
-            (incoming().type in ['vote', 'comment', 'reply', 'truth_update']
+            // Vote alert: verified by real vote document in same transaction or already present
+            (incoming().type == 'vote'
               && userId != request.auth.uid
+              && incoming().actorId == request.auth.uid
+              && incoming().situationId is string && isValidId(incoming().situationId)
+              && existsAfter(/databases/$(database)/documents/situations/$(incoming().situationId)/votes/$(request.auth.uid)))
+            ||
+            // Comment / reply alert: verified by real comment written by actor in same batch
+            (incoming().type in ['comment', 'reply']
+              && userId != request.auth.uid
+              && incoming().actorId == request.auth.uid
+              && incoming().situationId is string && isValidId(incoming().situationId)
+              && incoming().commentId is string && isValidId(incoming().commentId)
+              && existsAfter(/databases/$(database)/documents/situations/$(incoming().situationId)/comments/$(incoming().commentId))
+              && getAfter(/databases/$(database)/documents/situations/$(incoming().situationId)/comments/$(incoming().commentId)).data.authorId == request.auth.uid)
+            ||
+            // Truth update alert: strictly restricted to the situation owner
+            (incoming().type == 'truth_update'
+              && userId != request.auth.uid
+              && incoming().situationId is string && isValidId(incoming().situationId)
+              && isSituationOwner(incoming().situationId)
               && (!('actorId' in incoming()) || incoming().actorId == null || incoming().actorId == request.auth.uid))
             ||
             // Admin triggers moderation notification
@@ -611,7 +672,15 @@ service cloud.firestore {
         && (!('reviewedBy' in incoming()) || incoming().reviewedBy == null)
         && (!('reviewedAt' in incoming()) || incoming().reviewedAt == null)
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/situations/$(incoming().situationId));
+        && exists(/databases/$(database)/documents/situations/$(incoming().situationId))
+        && (
+          (incoming().targetType == 'situation' && (!('commentId' in incoming()) || incoming().commentId == null))
+          ||
+          (incoming().targetType == 'comment'
+            && incoming().commentId is string
+            && isValidId(incoming().commentId)
+            && exists(/databases/$(database)/documents/situations/$(incoming().situationId)/comments/$(incoming().commentId)))
+        );
 
       allow update: if isValidId(reportId)
         && isAdmin()

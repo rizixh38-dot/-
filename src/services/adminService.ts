@@ -1,11 +1,19 @@
 import {
+  DocumentSnapshot,
+  QueryConstraint,
   collection,
   doc,
+  documentId,
+  getDoc,
   getDocs,
+  increment,
   limit,
+  orderBy,
   query,
   serverTimestamp,
+  startAfter,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -17,7 +25,9 @@ import {
   Situation,
 } from '@/src/types/database';
 import { OperationType, db, handleFirestoreError } from '@/src/lib/firebase';
-import { docToSituation } from './situationsService';
+import { PaginatedResult, docToSituation } from './situationsService';
+
+export const ADMIN_PAGE_SIZE = 25;
 
 function toDate(v: unknown): Date | null {
   if (v && typeof v === 'object' && 'toDate' in v && typeof v.toDate === 'function') {
@@ -43,25 +53,60 @@ function docToReport(id: string, data: Record<string, unknown>): ReportItem {
   };
 }
 
-export async function fetchAllReportsAdmin(): Promise<ReportItem[]> {
+export async function fetchPendingReportsPage(params?: {
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<PaginatedResult<ReportItem>> {
+  const pageSize = params?.pageSize ?? ADMIN_PAGE_SIZE;
+  const cursor = params?.cursor ?? null;
+
+  const constraints: QueryConstraint[] = [
+    where('status', '==', 'pending'),
+    orderBy('createdAt', 'desc'),
+    orderBy(documentId(), 'desc'),
+  ];
+  if (cursor) constraints.push(startAfter(cursor));
+  constraints.push(limit(pageSize + 1));
+
   try {
-    const q = query(collection(db, 'reports'), limit(100));
+    const q = query(collection(db, 'reports'), ...constraints);
     const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => docToReport(d.id, d.data()))
-      .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
+    const hasMore = snap.docs.length > pageSize;
+    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: docs.map((d) => docToReport(d.id, d.data())),
+      lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'reports');
   }
 }
 
-export async function fetchAllSituationsAdmin(): Promise<Situation[]> {
+export async function fetchAdminSituationsPage(params?: {
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<PaginatedResult<Situation>> {
+  const pageSize = params?.pageSize ?? ADMIN_PAGE_SIZE;
+  const cursor = params?.cursor ?? null;
+
+  const constraints: QueryConstraint[] = [
+    orderBy('createdAt', 'desc'),
+    orderBy(documentId(), 'desc'),
+  ];
+  if (cursor) constraints.push(startAfter(cursor));
+  constraints.push(limit(pageSize + 1));
+
   try {
-    const q = query(collection(db, 'situations'), limit(100));
+    const q = query(collection(db, 'situations'), ...constraints);
     const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => docToSituation(d.id, d.data()))
-      .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
+    const hasMore = snap.docs.length > pageSize;
+    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: docs.map((d) => docToSituation(d.id, d.data())),
+      lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'situations');
   }
@@ -97,10 +142,19 @@ export async function adminResolveReport(params: {
         updatedAt: serverTimestamp(),
       });
     } else if (report.targetType === 'comment' && report.commentId) {
-      batch.update(doc(db, 'situations', report.situationId, 'comments', report.commentId), {
-        status: 'removed',
-        updatedAt: serverTimestamp(),
-      });
+      const commentRef = doc(db, 'situations', report.situationId, 'comments', report.commentId);
+      const commentSnap = await getDoc(commentRef);
+      if (commentSnap.exists() && commentSnap.data().status !== 'removed') {
+        batch.update(commentRef, {
+          status: 'removed',
+          updatedAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'situations', report.situationId), {
+          commentsCount: increment(-1),
+          lastCommentId: report.commentId,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
     batch.update(reportRef, {
       status: 'reviewed_removed',

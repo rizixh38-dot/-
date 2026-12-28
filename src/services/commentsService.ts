@@ -1,17 +1,29 @@
 import {
+  DocumentSnapshot,
+  QueryConstraint,
   collection,
   doc,
+  documentId,
   getDocs,
   increment,
   limit,
+  orderBy,
   query,
   serverTimestamp,
-  setDoc,
+  startAfter,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { CommentItem, Profile, Situation } from '@/src/types/database';
 import { OperationType, db, handleFirestoreError } from '@/src/lib/firebase';
+
+export const COMMENTS_PAGE_SIZE = 20;
+
+export interface PaginatedComments {
+  items: CommentItem[];
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}
 
 function toDate(v: unknown): Date | null {
   if (v && typeof v === 'object' && 'toDate' in v && typeof v.toDate === 'function') {
@@ -36,17 +48,32 @@ function docToComment(id: string, data: Record<string, unknown>): CommentItem {
   };
 }
 
-export async function fetchComments(situationId: string): Promise<CommentItem[]> {
+export async function fetchCommentsPage(params: {
+  situationId: string;
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<PaginatedComments> {
+  const { situationId, pageSize = COMMENTS_PAGE_SIZE, cursor = null } = params;
+  const constraints: QueryConstraint[] = [
+    where('status', '==', 'published'),
+    orderBy('createdAt', 'asc'),
+    orderBy(documentId(), 'asc'),
+  ];
+  if (cursor) {
+    constraints.push(startAfter(cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
   try {
-    const q = query(
-      collection(db, 'situations', situationId, 'comments'),
-      where('status', '==', 'published'),
-      limit(100)
-    );
+    const q = query(collection(db, 'situations', situationId, 'comments'), ...constraints);
     const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => docToComment(d.id, d.data()))
-      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: pageDocs.map((d) => docToComment(d.id, d.data())),
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `situations/${situationId}/comments`);
   }
@@ -63,6 +90,7 @@ export async function addComment(params: {
   const commentRef = doc(collection(db, 'situations', situation.id, 'comments'));
   const sitRef = doc(db, 'situations', situation.id);
 
+  // Combine comment creation, counter increment (+ lastCommentId proof), and notifications in ONE atomic batch
   const batch = writeBatch(db);
   batch.set(commentRef, {
     id: commentRef.id,
@@ -79,60 +107,51 @@ export async function addComment(params: {
   });
   batch.update(sitRef, {
     commentsCount: increment(1),
+    lastCommentId: commentRef.id,
     updatedAt: serverTimestamp(),
   });
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `situations/${situation.id}/comments/${commentRef.id}`);
-  }
-
-  // Send reply notification
   if (parentId && parentAuthorId && parentAuthorId !== profile.id) {
-    try {
-      const notifRef = doc(collection(db, 'users', parentAuthorId, 'notifications'));
-      await setDoc(notifRef, {
-        id: notifRef.id,
-        recipientId: parentAuthorId,
-        actorId: profile.id,
-        actorName: profile.displayName.slice(0, 60),
-        situationId: situation.id,
-        situationTitle: situation.title.slice(0, 160),
-        commentId: commentRef.id,
-        type: 'reply',
-        isRead: false,
-        createdAt: serverTimestamp(),
-      });
-    } catch (err) {
-      console.warn('Reply notification skipped:', err);
-    }
+    const replyNotifRef = doc(collection(db, 'users', parentAuthorId, 'notifications'));
+    batch.set(replyNotifRef, {
+      id: replyNotifRef.id,
+      recipientId: parentAuthorId,
+      actorId: profile.id,
+      actorName: profile.displayName.slice(0, 60),
+      situationId: situation.id,
+      situationTitle: situation.title.slice(0, 160),
+      commentId: commentRef.id,
+      type: 'reply',
+      isRead: false,
+      createdAt: serverTimestamp(),
+    });
   }
 
-  // Send comment notification to non-anonymous author
   if (
     !situation.isAnonymous &&
     situation.authorId !== 'anonymous' &&
     situation.authorId !== profile.id &&
     situation.authorId !== parentAuthorId
   ) {
-    try {
-      const notifRef = doc(collection(db, 'users', situation.authorId, 'notifications'));
-      await setDoc(notifRef, {
-        id: notifRef.id,
-        recipientId: situation.authorId,
-        actorId: profile.id,
-        actorName: profile.displayName.slice(0, 60),
-        situationId: situation.id,
-        situationTitle: situation.title.slice(0, 160),
-        commentId: commentRef.id,
-        type: 'comment',
-        isRead: false,
-        createdAt: serverTimestamp(),
-      });
-    } catch (err) {
-      console.warn('Comment notification skipped:', err);
-    }
+    const authorNotifRef = doc(collection(db, 'users', situation.authorId, 'notifications'));
+    batch.set(authorNotifRef, {
+      id: authorNotifRef.id,
+      recipientId: situation.authorId,
+      actorId: profile.id,
+      actorName: profile.displayName.slice(0, 60),
+      situationId: situation.id,
+      situationTitle: situation.title.slice(0, 160),
+      commentId: commentRef.id,
+      type: 'comment',
+      isRead: false,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `situations/${situation.id}/comments/${commentRef.id}`);
   }
 
   return {
@@ -155,6 +174,7 @@ export async function deleteComment(situationId: string, commentId: string): Pro
   batch.delete(doc(db, 'situations', situationId, 'comments', commentId));
   batch.update(doc(db, 'situations', situationId), {
     commentsCount: increment(-1),
+    lastCommentId: commentId,
     updatedAt: serverTimestamp(),
   });
   try {

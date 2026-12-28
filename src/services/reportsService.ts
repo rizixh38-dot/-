@@ -20,23 +20,20 @@ export async function submitReport(params: {
   reason: ReportReason;
   details: string;
 }): Promise<'submitted' | 'duplicate'> {
-  // Check for existing pending report by this reporter on same target
+  // Narrowed indexed query (at most 5 docs instead of 20)
   try {
     const q = query(
       collection(db, 'reports'),
       where('reporterId', '==', params.reporterId),
       where('situationId', '==', params.situationId),
-      limit(20)
+      where('status', '==', 'pending'),
+      where('targetType', '==', params.targetType),
+      limit(5)
     );
     const snap = await getDocs(q);
-    const duplicate = snap.docs.some((d) => {
-      const data = d.data();
-      return (
-        data.status === 'pending' &&
-        data.targetType === params.targetType &&
-        (data.commentId ?? null) === (params.commentId ?? null)
-      );
-    });
+    const duplicate = snap.docs.some(
+      (d) => (d.data().commentId ?? null) === (params.commentId ?? null)
+    );
     if (duplicate) return 'duplicate';
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'reports');
@@ -49,7 +46,7 @@ export async function submitReport(params: {
       reporterId: params.reporterId,
       targetType: params.targetType,
       situationId: params.situationId,
-      commentId: params.commentId ?? null,
+      commentId: params.targetType === 'comment' ? params.commentId ?? null : null,
       targetExcerpt: params.targetExcerpt.trim().slice(0, 200),
       reason: params.reason,
       details: params.details.trim().slice(0, 500),

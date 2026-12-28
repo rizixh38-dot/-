@@ -14,6 +14,9 @@ import { EmptyState } from './FeedbackStates';
 
 interface NotificationsViewProps {
   items: NotificationItem[];
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onOpenSituation: (item: NotificationItem) => void;
   onMarkAllRead: () => void;
 }
@@ -34,6 +37,9 @@ function getNotifIcon(type: NotificationType) {
 
 export function NotificationsView({
   items,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   onOpenSituation,
   onMarkAllRead,
 }: NotificationsViewProps) {
@@ -99,6 +105,19 @@ export function NotificationsView({
               )}
             </button>
           ))}
+
+          {hasMore && onLoadMore && (
+            <div className="p-4 text-center bg-white">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+                className="min-h-[40px] px-5 rounded-xl bg-[#F7F6FB] border border-[#E6E3F0] text-xs font-medium text-[#5A6072] hover:bg-[#F1EFF7] hover:text-[#1E2230] disabled:opacity-60"
+              >
+                {loadingMore ? t('loading') : t('loadMore')}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -1,14 +1,21 @@
 import {
+  DocumentSnapshot,
   collection,
   doc,
+  documentId,
+  getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
+  startAfter,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
 import { NotificationItem, NotificationType } from '@/src/types/database';
 import { OperationType, db, handleFirestoreError } from '@/src/lib/firebase';
+
+export const NOTIFICATIONS_LIVE_LIMIT = 20;
 
 function toDate(v: unknown): Date | null {
   if (v && typeof v === 'object' && 'toDate' in v && typeof v.toDate === 'function') {
@@ -34,22 +41,54 @@ function docToNotification(id: string, data: Record<string, unknown>): Notificat
 
 export function subscribeNotifications(
   uid: string,
-  onData: (items: NotificationItem[]) => void
+  onData: (items: NotificationItem[], lastDoc: DocumentSnapshot | null, hasMore: boolean) => void
 ): () => void {
   const path = `users/${uid}/notifications`;
-  const q = query(collection(db, path), limit(40));
+  const q = query(
+    collection(db, path),
+    orderBy('createdAt', 'desc'),
+    orderBy(documentId(), 'desc'),
+    limit(NOTIFICATIONS_LIVE_LIMIT + 1)
+  );
   return onSnapshot(
     q,
     (snap) => {
-      const list = snap.docs
-        .map((d) => docToNotification(d.id, d.data()))
-        .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
-      onData(list);
+      const hasMore = snap.docs.length > NOTIFICATIONS_LIVE_LIMIT;
+      const docs = hasMore ? snap.docs.slice(0, NOTIFICATIONS_LIVE_LIMIT) : snap.docs;
+      const list = docs.map((d) => docToNotification(d.id, d.data()));
+      const lastDoc = docs.length > 0 ? docs[docs.length - 1] : null;
+      onData(list, lastDoc, hasMore);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );
+}
+
+export async function fetchOlderNotifications(
+  uid: string,
+  cursor: DocumentSnapshot
+): Promise<{ items: NotificationItem[]; lastDoc: DocumentSnapshot | null; hasMore: boolean }> {
+  const path = `users/${uid}/notifications`;
+  try {
+    const q = query(
+      collection(db, path),
+      orderBy('createdAt', 'desc'),
+      orderBy(documentId(), 'desc'),
+      startAfter(cursor),
+      limit(NOTIFICATIONS_LIVE_LIMIT + 1)
+    );
+    const snap = await getDocs(q);
+    const hasMore = snap.docs.length > NOTIFICATIONS_LIVE_LIMIT;
+    const docs = hasMore ? snap.docs.slice(0, NOTIFICATIONS_LIVE_LIMIT) : snap.docs;
+    return {
+      items: docs.map((d) => docToNotification(d.id, d.data())),
+      lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
 }
 
 export async function markNotificationRead(uid: string, notifId: string): Promise<void> {
